@@ -13,8 +13,14 @@
 //   dismiss   → clears a report ("keep it")
 //   ban       → blocks or unblocks an account: no likes, comments, follows, reports or purchases; comments hidden
 //   verify    → adds or removes the verified badge on a profile
+//   place     → puts spots on the wall for FREE, live right away (for your channel's sponsors).
+//               Optional "Sponsor" label, optional @handle to give the spots to someone's profile.
 
 const PRICES = { 1: 149, 2: 500, 5: 2900, 10: 11000 }; // cents. Must match PRICES in index.html.
+const WALL = 1000;
+const MAX_PLACE = 25;
+const MAX_IMG = 512 * 1024;
+const MAX_IMG_TOTAL = 3 * 1024 * 1024;
 
 const json = (o, s = 200) =>
   new Response(JSON.stringify(o), { status: s, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
@@ -54,6 +60,77 @@ async function getOrder(env, orderId) {
   const rows = await readJson(await sb(env,
     `/rest/v1/orders?id=eq.${orderId}&select=id,status,amount_cents,stripe_payment_intent_id,spots(id,size,status,image_path)`));
   return Array.isArray(rows) && rows[0] ? rows[0] : null;
+}
+
+function decodeBase64(b64) {
+  const bin = atob(b64), out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+// Free placement for sponsors. Same checks as a paid checkout, minus the payment.
+async function place(env, me, body) {
+  const items = Array.isArray(body.items) ? body.items : [];
+  if (!items.length) return json({ error: 'Pick a spot first.' }, 400);
+  if (items.length > MAX_PLACE) return json({ error: `Place up to ${MAX_PLACE} spots at a time.` }, 400);
+
+  // Whose profile the spots go on: yours, or the @handle you typed.
+  let owner = me;
+  const handle = typeof body.handle === 'string' ? body.handle.trim().replace(/^@/, '').toLowerCase() : '';
+  if (handle) {
+    if (!/^[a-z0-9-]{3,20}$/.test(handle)) return json({ error: 'That @handle doesn’t look right.' }, 400);
+    const p = await readJson(await sb(env, `/rest/v1/profiles?handle=eq.${handle}&select=id`));
+    if (!Array.isArray(p) || !p[0]) return json({ error: `No one goes by @${handle}.` }, 404);
+    owner = p[0].id;
+  }
+
+  let imgBytes = 0;
+  const clean = [], uploads = [];
+  for (const it of items) {
+    const x = Number(it.x), y = Number(it.y), size = Number(it.size);
+    if (!Number.isInteger(x) || !Number.isInteger(y) || !PRICES[size] || x < 0 || y < 0 || x + size > WALL || y + size > WALL)
+      return json({ error: 'That spot doesn’t fit on the wall.' }, 400);
+    const row = { x, y, size, kind: it.kind, caption: typeof it.caption === 'string' ? it.caption.trim().slice(0, 40) : '' };
+    if (it.kind === 'color') {
+      if (!/^#[0-9a-fA-F]{6}$/.test(it.color || '')) return json({ error: 'Pick a color.' }, 400);
+      row.color = it.color;
+    } else if (it.kind === 'draw' || it.kind === 'image') {
+      const m = /^data:(image\/(png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(it.image || '');
+      if (!m) return json({ error: 'The picture couldn’t be read. Try a JPG or PNG.' }, 400);
+      const bytes = decodeBase64(m[3]);
+      imgBytes += bytes.length;
+      if (bytes.length > MAX_IMG || imgBytes > MAX_IMG_TOTAL) return json({ error: 'That picture is too big.' }, 400);
+      const path = `${owner}/${crypto.randomUUID()}.${m[2] === 'jpeg' ? 'jpg' : m[2]}`;
+      uploads.push({ path, bytes, type: m[1] });
+      row.image_path = path;
+    } else {
+      return json({ error: 'The spot is missing its design.' }, 400);
+    }
+    clean.push(row);
+  }
+
+  const saved = [];
+  for (const u of uploads) {
+    const r = await sb(env, `/storage/v1/object/pixels/${u.path}`, {
+      method: 'POST', headers: { 'content-type': u.type, 'x-upsert': 'false', 'cache-control': '31536000' }, body: u.bytes,
+    });
+    if (!r.ok) { await deletePictures(env, saved); return json({ error: 'The picture couldn’t be saved. Try again.' }, 502); }
+    saved.push(u.path);
+  }
+
+  const r = await sb(env, '/rest/v1/rpc/pp_owner_place', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ p_owner: owner, p_items: clean, p_sponsor: body.sponsor === true }),
+  });
+  if (!r.ok) {
+    await deletePictures(env, saved);
+    const t = await r.text();
+    if (/no_double_sell|exclusion|23P01/i.test(t)) return json({ error: 'That spot is already taken.', code: 'taken' }, 409);
+    if (/pp_text_ok|check constraint|23514/i.test(t)) return json({ error: 'That caption can’t be used. Try different words.' }, 400);
+    return json({ error: 'Couldn’t place it. Try again.' }, 502);
+  }
+  const ids = await readJson(r);
+  return json({ ok: true, ids: Array.isArray(ids) ? ids : [], placed: clean.length });
 }
 
 async function profiles(env, ids) {
@@ -234,6 +311,7 @@ export async function onRequestPost({ request, env }) {
     if (body.action === 'list') return json(await list(env));
     if (body.action === 'ban') return ban(env, user.id, body.user, body.on);
     if (body.action === 'verify') return verify(env, body.user, body.on);
+    if (body.action === 'place') return place(env, user.id, body);
     const id = Number(body.order ?? body.spot ?? body.comment ?? body.report);
     if (!Number.isInteger(id) || id <= 0) return json({ error: 'Bad request.' }, 400);
     if (body.action === 'approve') return approve(env, id, body.remove);
